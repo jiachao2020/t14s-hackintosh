@@ -1,0 +1,112 @@
+--- /home/jiachao/.zcode/workspace/default/mac-free/runner/t14s/pristine/tools/stage1-kc/native-display/X1EGopDisplay.cpp	2026-12-14 23:18:04.000000000 +0800
++++ /home/jiachao/.zcode/workspace/default/mac-free/snapdragon-hackintosh/sqlsec-Snapdragon-Hackintosh-3563c00/tools/stage1-kc/native-display/X1EGopDisplay.cpp	2026-12-16 10:57:08.507391568 +0800
+@@ -5994,7 +5994,8 @@
+ 
+ // 8-bit BGRA, 16-bit half-float RGBA, and 'b3a8': two planes, 10-bit extended-range BGR in 32 bits and 8-bit alpha (QuartzCore's
+ // four_cc_to_mtl_format: Metal's format 550), what WindowServer draws with a deep framebuffer (CADeviceUseCIF10).
+-static constexpr uint32_t kFormatBGRA = 'BGRA', kFormatRGhA = 'RGhA', kFormatB3A8 = 'b3a8', kFormatLosslessBGRA = '&BGA';
++static constexpr uint32_t kFormatBGRA = 'BGRA', kFormatRGhA = 'RGhA', kFormatB3A8 = 'b3a8', kFormatLosslessBGRA = '&BGA',
++                      kFormatLosslessB3A8 = '&b38';
+ 
+ // '&BGA' plane 0 comes in two forms: WindowServer's framebuffers carry plain BGRA rows (bytes per element 4, linear row bytes),
+ // while surfaces whose plane is described by the compressed accounting report one 16-line tile row (16 x the 16-pixel-aligned
+@@ -6008,6 +6009,24 @@
+     return planeRowBytes;
+ }
+ 
++// '&b38' is the lossless-compressed fourcc of 'b3a8' (RGB10A8_2P_XR10, CoreVideo's Lossless_30RGBLE_8A_BiPlanar): plane 0
++// holds the same linear 32-bit XR10 words as 'b3a8', while its plane description reports a 16-line tile row like '&BGA'
++// (and the 1024-byte 16x16 tile as bytes per element rather than 4). The alpha plane is not scanned out.
++static bool losslessB3A8Plane0(IOSurface *surface, uint64_t width, uint64_t &base, uint64_t &rowBytes)
++{
++    if (ioSurfacePlaneCount(surface) < 1u)
++        return false;
++    const uint64_t planeRowBytes = ioSurfacePlaneBytesPerRow(surface, 0u);
++    if (!width || !planeRowBytes)
++        return false;
++    const uint64_t linear = losslessLinearRowBytes(planeRowBytes, width);
++    if (linear < width * 4u || linear > (width + 15u) * 4u + 64u)
++        return false;
++    base += ioSurfacePlaneOffset(surface, 0u);
++    rowBytes = linear;
++    return true;
++}
++
+ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
+ {
+     if (!surface) {
+@@ -6543,11 +6562,24 @@
+     IOMemoryDescriptor *memory = ioSurfaceMemory(surface);
+     bool isB3A8 = false;
+     if (format == kFormatLosslessBGRA) {
+-        if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
++        const uint64_t planeRow = ioSurfacePlaneBytesPerRow(surface, 0);
++        if (ioSurfacePlaneCount(surface) < 1 || !planeRow || !width) {
++            static uint32_t sBgaBadPlaneLogs = 0;
++            if (sBgaBadPlaneLogs++ < 4)
++                IOLog("XnuDisplay: lossless BGRA bad plane: planes=%u row=%llu %llux%llu element=%llu\n",
++                      ioSurfacePlaneCount(surface), planeRow, width, height, ioSurfacePlaneBytesPerElement(surface, 0));
+             return false;
++        }
+         base += ioSurfacePlaneOffset(surface, 0);
+-        rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0), width);
++        rowBytes = losslessLinearRowBytes(planeRow, width);
++        if (rowBytes < width * 4u)
++            return false;
+         format = kFormatBGRA;
++    } else if (format == kFormatLosslessB3A8) {
++        if (!losslessB3A8Plane0(surface, width, base, rowBytes))
++            return false;
++        format = kFormatB3A8;
++        isB3A8 = true;
+     } else if (format == kFormatB3A8) {
+         if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
+             return false;
+@@ -6556,8 +6588,13 @@
+         isB3A8 = true;
+     }
+     if ((format != kFormatBGRA && !isB3A8) || !memory || !width || !height ||
+-        width > rowBytes / 4u || base > memory->getLength() || height > (memory->getLength() - base) / rowBytes)
++        width > rowBytes / 4u || base > memory->getLength() || height > (memory->getLength() - base) / rowBytes) {
++        static uint32_t sCaptureRejectLogs = 0;
++        if (sCaptureRejectLogs++ < 8)
++            IOLog("XnuDisplay: capture reject fmt=%#x %llux%llu row=%llu base=%#llx memlen=%llu b3a8=%d\n",
++                  format, width, height, rowBytes, base, memory ? (uint64_t)memory->getLength() : 0ULL, isB3A8 ? 1 : 0);
+         return false;
++    }
+ 
+     if (!ready && (gpuFence || fAdrenoSvc)) {
+         x1e_gpu::X1ESurfaceFenceReply reply{};
+@@ -9403,7 +9440,7 @@
+     {
+         const uint32_t f = ioSurfacePixelFormat(surface);
+         if (!fGpu.ready() && fShadow && fPendingDirtyX0 && fPendingDirtyX1 &&
+-            (f == kFormatBGRA || f == kFormatLosslessBGRA || f == kFormatB3A8)) {
++            (f == kFormatBGRA || f == kFormatLosslessBGRA || f == kFormatB3A8 || f == kFormatLosslessB3A8)) {
+             if (refresh && surface != fShown)
+                 return false;
+             return captureSurfacePhase1(surface, 0, refresh, true) && flushDirtyToScanout(false);
+@@ -9424,13 +9461,20 @@
+     // xnulinux: WindowServer's framebuffers are '&BGA' (Apple's lossless-compressed 32-bit BGRA). The CPU Metal device never
+     // compresses: plane 0 holds plain BGRA rows (the surface's own row bytes are those of the compressed layout).
+     if (format == kFormatLosslessBGRA) {
+-        if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
++        const uint64_t planeRow = ioSurfacePlaneBytesPerRow(surface, 0);
++        if (ioSurfacePlaneCount(surface) < 1 || !planeRow || !width)
+             return false;
+         base += ioSurfacePlaneOffset(surface, 0);
+-        rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0), width);
++        rowBytes = losslessLinearRowBytes(planeRow, width);
++        if (rowBytes < width * 4u)
++            return false;
+         format = kFormatBGRA;
+     }
+-    if (format == kFormatB3A8) {   // the colour plane; alpha is not shown
++    if (format == kFormatLosslessB3A8) {
++        if (!losslessB3A8Plane0(surface, width, base, rowBytes))
++            return false;
++        format = kFormatB3A8;
++    } else if (format == kFormatB3A8) {   // the colour plane; alpha is not shown
+         if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
+             return false;
+         base += ioSurfacePlaneOffset(surface, 0);

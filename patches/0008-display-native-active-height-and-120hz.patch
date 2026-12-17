@@ -1,0 +1,127 @@
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -6481,8 +6481,9 @@
+                 preUbwc.matched = false;
+             }
+         };
+-        if (preUbwc.matched && (!preUbwc.firstPa || preUbwc.width != fVideo.v_width ||
+-                               preUbwc.height != fVideo.v_height || !preUbwc.totalBytes ||
++        if (preUbwc.matched && (!preUbwc.firstPa ||
++                               preUbwc.width != (fScanoutWidth ? fScanoutWidth : fVideo.v_width) ||
++                               preUbwc.height != (fScanoutHeight ? fScanoutHeight : fVideo.v_height) || !preUbwc.totalBytes ||
+                                preUbwc.totalBytes > kDpuSmmuSlotBytes))
+             releasePreUbwc();
+         if (fGpu.ready()) {
+@@ -7111,8 +7112,9 @@
+         absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+         fDpuMilliHz = ns ? static_cast<uint32_t>(static_cast<uint64_t>(f1 - f0) * 1000000000000ULL / ns) : 0;
+         fDpuIntfOff = off;
+-        fDpuVTotal = (vtotal > fVideo.v_height && vtotal < 8192u) ? vtotal : static_cast<uint32_t>(fVideo.v_height + 40u);
+-        fDpuVStart = (vstart <= fDpuVTotal - fVideo.v_height) ? vstart : 0;
++        const uint32_t activeH = fScanoutHeight ? fScanoutHeight : static_cast<uint32_t>(fVideo.v_height);
++        fDpuVTotal = (vtotal > activeH && vtotal < 8192u) ? vtotal : static_cast<uint32_t>(activeH + 40u);
++        fDpuVStart = (vstart <= fDpuVTotal - activeH) ? vstart : 0;
+         fDpuVsyncActive = true;
+         IOLog("XnuDisplay: DPU INTF_%u panel refresh %u.%03u Hz measured (%u frames / %llu us), VBL grid %u Hz%s\n", i,
+               fDpuMilliHz / 1000, fDpuMilliHz % 1000, f1 - f0, ns / 1000, fRefreshHz,
+@@ -9178,13 +9180,14 @@
+     }
+ }
+ 
+-// The panel row the beam is on, or fVideo.v_height while it is in vertical blanking.
++// The panel row the beam is on, or the active panel height while it is in vertical blanking.
+ uint32_t XnuDisplay::dpuActiveRow(uint32_t line) const
+ {
++    const uint32_t activeH = fScanoutHeight ? fScanoutHeight : static_cast<uint32_t>(fVideo.v_height);
+     if (line < fDpuVStart)
+-        return static_cast<uint32_t>(fVideo.v_height);
++        return activeH;
+     const uint32_t row = line - fDpuVStart;
+-    return row < fVideo.v_height ? row : static_cast<uint32_t>(fVideo.v_height);
++    return row < activeH ? row : activeH;
+ }
+ 
+ // The VBL tick's time locked to the end of the panel's active area (the start of vertical blanking), from the INTF line counter.
+@@ -9197,7 +9200,8 @@
+         fDpuPllBadReads++;
+         return false;
+     }
+-    const uint32_t target = fDpuVStart + static_cast<uint32_t>(fVideo.v_height);   // first line after the active area
++    const uint32_t activeH = fScanoutHeight ? fScanoutHeight : static_cast<uint32_t>(fVideo.v_height);
++    const uint32_t target = fDpuVStart + activeH;   // first line after the active area
+     uint32_t lines = (target + fDpuVTotal - line) % fDpuVTotal;
+     if (lines < fDpuVTotal / 4u)   // just past a tick (or right before one): the next blanking, a whole frame later
+         lines += fDpuVTotal;
+@@ -9215,8 +9219,9 @@
+     const uint32_t margin = 64u;
+     const uint32_t dangerLo = (physY0 > margin) ? (physY0 - margin) : 0u;
+     const uint32_t dangerHi = physY1;
++    const uint32_t activeH = fScanoutHeight ? fScanoutHeight : static_cast<uint32_t>(fVideo.v_height);
+     uint32_t row = dpuActiveRow(fDpuMdp[(fDpuIntfOff + kIntfLineCount) / 4u]);
+-    if (row >= fVideo.v_height || row < dangerLo || row > dangerHi)
++    if (row >= activeH || row < dangerLo || row > dangerHi)
+         return;
+     // The beam is over the dirty rows: writing now would show the frame's top half old and bottom half new. Wait (at most 4 ms)
+     // until the beam has passed them or is in vertical blanking.
+@@ -9224,7 +9229,7 @@
+     for (unsigned i = 0; i < 80u; i++) {
+         IODelay(50);
+         row = dpuActiveRow(fDpuMdp[(fDpuIntfOff + kIntfLineCount) / 4u]);
+-        if (row >= fVideo.v_height || row > dangerHi || row < dangerLo)
++        if (row >= activeH || row > dangerHi || row < dangerLo)
+             break;
+     }
+     uint64_t ns = 0;
+@@ -9480,8 +9485,10 @@
+     uint64_t began = mach_absolute_time();
+     ScanoutResource *resource = scanoutResource(surface, format);
+     IOReturn status = resource ? kIOReturnSuccess : kIOReturnNoResources;
+-    uint32_t width = resource ? (resource->width < fVideo.v_width ? resource->width : static_cast<uint32_t>(fVideo.v_width)) : 0;
+-    uint32_t height = resource ? (resource->height < fVideo.v_height ? resource->height : static_cast<uint32_t>(fVideo.v_height)) : 0;
++    const uint32_t scanoutW = fScanoutWidth ? fScanoutWidth : static_cast<uint32_t>(fVideo.v_width);
++    const uint32_t scanoutH = fScanoutHeight ? fScanoutHeight : static_cast<uint32_t>(fVideo.v_height);
++    uint32_t width = resource ? (resource->width < scanoutW ? resource->width : scanoutW) : 0;
++    uint32_t height = resource ? (resource->height < scanoutH ? resource->height : scanoutH) : 0;
+     if (resource && fScanoutResource != resource->id) {
+         struct {VirtioGpuHeader h; VirtioGpuRect rect; uint32_t scanout, id, width, height, format, padding, strides[4], offsets[4];}
+             scanout = {{0x10d, 0, 0, 0, 0, {}}, {0, 0, width, height}, 0, resource->id, resource->width, resource->height, format, 0,
+@@ -9581,7 +9588,7 @@
+             if (fRow)
+                 IOFree(fRow, fRowBytes);
+             if (fLine)
+-                IOFree(fLine, fVideo.v_width * 4);
++                IOFree(fLine, static_cast<size_t>(fScanoutWidth) * 4u);
+             if (fHalfToByte)
+                 IOFree(fHalfToByte, 16384);
+             fRow = nullptr;
+@@ -9699,7 +9706,8 @@
+             }
+             if (!fScaledCopies++)
+                 IOLog("XnuDisplay: fast-shadow scaling %llux%llu -> %ux%u -> %lux%lu (%u stripes)\n",
+-                      width, height, fRenderWidth, fRenderHeight, fVideo.v_width, fVideo.v_height, workers + 1u);
++                      width, height, fRenderWidth, fRenderHeight,
++                      static_cast<unsigned long>(fScanoutWidth), static_cast<unsigned long>(fScanoutHeight), workers + 1u);
+         } else {
+             for (uint64_t y = 0; y < copyHeight; y++)
+                 memcpy(fScanout + y * fScanoutRowBytes, bytes + base + y * rowBytes, copyWidth * 4);
+--- a/tools/stage1-kc/native-display/X1EDpuTiming.h
++++ b/tools/stage1-kc/native-display/X1EDpuTiming.h
+@@ -116,8 +116,16 @@
+     };
+ 
+     if (!isVirtioGpu) {
+-        // Bare-metal Samsung ATNA45DC02-0 EDID only supports 60 and 90 Hz.
+-        if (dpu90HzMode >= 2u || bootHz >= 90u) {
++        // Bare-metal panels: the Yoga Slim 7x panel is 60/90 Hz; the ThinkPad T14s native
++        // panel runs at 120 Hz (droidvm-display-hz=120), so publish its boot rate instead
++        // of the hard-coded 90/60 pair.
++        if (dpu90HzMode >= 2u) {
++            pushUnique(90u);
++            pushUnique(60u);
++        } else if (bootHz > 90u) {
++            pushUnique(bootHz);
++            pushUnique(60u);
++        } else if (bootHz >= 90u) {
+             pushUnique(90u);
+             pushUnique(60u);
+         } else if (dpu90HzMode == 1u) {

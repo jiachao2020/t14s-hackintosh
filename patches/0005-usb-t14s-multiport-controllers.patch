@@ -1,0 +1,192 @@
+--- /home/jiachao/.zcode/workspace/default/mac-free/runner/t14s/pristine/tools/stage1-kc/native-usb/X1EUsbXhci.cpp	2026-12-14 23:18:04.000000000 +0800
++++ /home/jiachao/.zcode/workspace/default/mac-free/snapdragon-hackintosh/sqlsec-Snapdragon-Hackintosh-3563c00/tools/stage1-kc/native-usb/X1EUsbXhci.cpp	2026-12-16 11:17:49.255397449 +0800
+@@ -54,7 +54,14 @@
+     { "usb-host0", 0x0A000000ULL, 1, 0x14A0u },
+     { "usb-host1", 0x0A600000ULL, 2, 0x1420u },
+     { "usb-host2", 0x0A800000ULL, 3, 0x1460u },
++    // ThinkPad T14s Gen 6: a000000 is disabled in the board DTB; USB-A is the multiport controller
++    // at 0x0A400000 (two USB2 + two USB3 ports, APPS SMMU SID 0x1400) and the single USB2 port at
++    // 0x0A200000 (SID 0x14e0).  Both are host-mode DWC3 cores on X1E80100.
++    { "usb-host3", 0x0A400000ULL, 4, 0x1400u },
++    { "usb-host4", 0x0A200000ULL, 5, 0x14E0u },
+ };
++static constexpr uint32_t kControllerCount = sizeof(kControllers) / sizeof(kControllers[0]);
++static constexpr uint32_t kMaxWakePorts = 8;
+ 
+ static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
+ static constexpr uint32_t kAppsSmmuBytes = 0x100000u; // 1 MiB (qcom,x1e80100-smmu-500)
+@@ -313,13 +320,14 @@
+ //   - USB2 (port[1], index 0): write LWS=1, PLS=15 (Resume), wait 20 ms, then LWS=1, PLS=0 (U0)
+ static void usbU3GuardianThread(void *, wait_result_t)
+ {
+-    IOMemoryMap *maps[3] = { nullptr, nullptr, nullptr };
+-    volatile uint32_t *bases[3] = { nullptr, nullptr, nullptr };
+-    uint32_t capLens[3] = { 0, 0, 0 };
+-    uint32_t usb2ResumeCountdown[3] = { 0, 0, 0 };
++    IOMemoryMap *maps[kControllerCount] = {};
++    volatile uint32_t *bases[kControllerCount] = {};
++    uint32_t capLens[kControllerCount] = {};
++    uint32_t maxPorts[kControllerCount] = {};
++    uint32_t usb2ResumeCountdown[kControllerCount][kMaxWakePorts] = {};
+     uint32_t wakeLogs = 0;
+ 
+-    for (uint32_t i = 0; i < 3u; i++) {
++    for (uint32_t i = 0; i < kControllerCount; i++) {
+         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+             kControllers[i].phys, kXhciWindowBytes, kIODirectionInOut);
+         if (!md) continue;
+@@ -329,55 +337,65 @@
+         maps[i] = m;
+         bases[i] = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+         capLens[i] = mmioRead32(bases[i], 0x00u) & 0xffu;
++        const uint32_t hcs1 = mmioRead32(bases[i], 0x04u);
++        maxPorts[i] = (hcs1 >> 24) & 0xffu;
++        if (maxPorts[i] > kMaxWakePorts)
++            maxPorts[i] = kMaxWakePorts;
+     }
+ 
+     for (;;) {
+-        for (uint32_t i = 0; i < 3u; i++) {
++        for (uint32_t i = 0; i < kControllerCount; i++) {
+             volatile uint32_t *base = bases[i];
+             if (!base || capLens[i] < 0x20u) continue;
+             uint32_t cmd = mmioRead32(base, capLens[i] + 0x00u);
+             if (!(cmd & 1u)) {
+-                usb2ResumeCountdown[i] = 0;
++                for (uint32_t p = 0; p < kMaxWakePorts; p++)
++                    usb2ResumeCountdown[i][p] = 0;
+                 continue; // controller halted / resetting
+             }
+ 
+-            // Port 1 (USB2): handle 2-phase Resume (PLS=15 -> 20ms -> PLS=0)
+-            uint32_t p1Off = capLens[i] + 0x400u;
+-            uint32_t p1 = mmioRead32(base, p1Off);
+-            uint32_t p1Pls = (p1 >> 5) & 0xfu;
+-            if (usb2ResumeCountdown[i] > 0) {
+-                if (--usb2ResumeCountdown[i] == 0) {
+-                    if ((p1 & 3u) == 3u && p1Pls == 15u) {
+-                        uint32_t wr0 = (p1 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
+-                        mmioWrite32(base, p1Off, wr0);
++            for (uint32_t p = 0; p < maxPorts[i]; p++) {
++                const uint32_t portOff = capLens[i] + 0x400u + p * 0x10u;
++                const uint32_t portsc = mmioRead32(base, portOff);
++                const uint32_t ccs = portsc & 1u;
++                const uint32_t spd = (portsc >> 10) & 0xfu;
++                const uint32_t pls = (portsc >> 5) & 0xfu;
++                const bool superSpeed = spd >= 4u; // USB3 SuperSpeed/SuperSpeedPlus
++
++                if (usb2ResumeCountdown[i][p] > 0) {
++                    if (--usb2ResumeCountdown[i][p] == 0) {
++                        if (ccs && pls == 15u) {
++                            uint32_t wr0 = (portsc & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
++                            mmioWrite32(base, portOff, wr0);
++                            if (wakeLogs < 24u) {
++                                wakeLogs++;
++                                IOLog("[x1e-usb] U3-WAKE %s port[%u](USB2) -> U0 (after=%#x)\n",
++                                      kControllers[i].name, p + 1, mmioRead32(base, portOff));
++                            }
++                        }
++                    }
++                } else if (ccs && pls == 3u) {
++                    if (superSpeed) {
++                        // USB3: direct LWS=1, PLS=0 (U0)
++                        uint32_t wr0 = (portsc & 0x0E000200u) | (1u << 16);
++                        mmioWrite32(base, portOff, wr0);
+                         if (wakeLogs < 24u) {
+                             wakeLogs++;
+-                            IOLog("[x1e-usb] U3-WAKE %s port[1](USB2) -> U0 (after=%#x)\n",
+-                                  kControllers[i].name, mmioRead32(base, p1Off));
++                            IOLog("[x1e-usb] U3-WAKE %s port[%u](USB3) PLS=3 -> U0 (after=%#x)\n",
++                                  kControllers[i].name, p + 1, mmioRead32(base, portOff));
++                        }
++                    } else {
++                        // USB2: LWS=1, PLS=15 (Resume), then U0 after 20 ms
++                        uint32_t wr15 = (portsc & 0x0E000200u) | (1u << 16) | (15u << 5);
++                        mmioWrite32(base, portOff, wr15);
++                        usb2ResumeCountdown[i][p] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
++                        if (wakeLogs < 24u) {
++                            wakeLogs++;
++                            IOLog("[x1e-usb] U3-WAKE %s port[%u](USB2) PLS=3 -> Resume(15)\n",
++                                  kControllers[i].name, p + 1);
+                         }
+                     }
+                 }
+-            } else if ((p1 & 3u) == 3u && p1Pls == 3u) {
+-                uint32_t wr15 = (p1 & 0x0E000200u) | (1u << 16) | (15u << 5); // LWS=1, PLS=15 (Resume)
+-                mmioWrite32(base, p1Off, wr15);
+-                usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
+-                if (wakeLogs < 24u) {
+-                    wakeLogs++;
+-                    IOLog("[x1e-usb] U3-WAKE %s port[1](USB2) PLS=3 -> Resume(15)\n", kControllers[i].name);
+-                }
+-            }
+-
+-            // Port 2 (USB3): direct LWS=1, PLS=0 (U0)
+-            uint32_t p2Off = capLens[i] + 0x410u;
+-            uint32_t p2 = mmioRead32(base, p2Off);
+-            if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
+-                uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
+-                mmioWrite32(base, p2Off, wr0);
+-                if (wakeLogs < 24u) {
+-                    wakeLogs++;
+-                    IOLog("[x1e-usb] U3-WAKE %s port[2](USB3) PLS=3 -> U0 (after=%#x)\n",
+-                          kControllers[i].name, mmioRead32(base, p2Off));
+-                }
+             }
+         }
+         IOSleep(5);
+@@ -1212,7 +1230,7 @@
+     {
+         uint32_t orig = value;
+         uint32_t regOff = static_cast<uint32_t>((base + offset) & 0x7fffu);
+-        bool isPortSc = (regOff == 0x420u || regOff == 0x430u);
++        bool isPortSc = regOff >= 0x420u && regOff <= 0x470u && ((regOff - 0x420u) % 0x10u) == 0u;
+         if (regOff == 0x20u) {
+             // USBCMD: clear EU3S (bit 10)
+             value &= ~(1u << 10);
+@@ -1312,7 +1330,7 @@
+                 }
+             }
+             // At t+60s (after devices & DriverKit drivers are up), inspect Slot1 EP0..EP5 & recent IR[1] events
+-            if ((desc.busNum == 0u || desc.busNum == 2u) && tag[2] == '6') {
++            if (tag[2] == '6') {
+                 IOLog("[x1e-usb]     %s PORTPMSC[1]=%#x PORTPMSC[2]=%#x\n",
+                       desc.name, mmioRead32(base, capLen + 0x404u), mmioRead32(base, capLen + 0x414u));
+                 if (dcbaap >= 0x880000000ULL && dcbaap < 0xA80000000ULL) {
+@@ -1447,14 +1465,14 @@
+     PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
+     IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
+ 
+-    bool validMask[3] = { false, false, false };
+-    bool connectedMask[3] = { false, false, false };
+-    uint16_t validSids[3] = { 0, 0, 0 };
++    bool validMask[kControllerCount] = {};
++    bool connectedMask[kControllerCount] = {};
++    uint16_t validSids[kControllerCount] = {};
+     uint32_t validCount = 0;
+ 
+     // Pass 1: inspect, apply X1E80100 DWC3 host quirks, and cleanly halt all live controllers
+     // BEFORE reprogramming APPS SMMU stream routes.
+-    for (uint32_t idx = 0; idx < (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])); idx++) {
++    for (uint32_t idx = 0; idx < kControllerCount; idx++) {
+         const auto &desc = kControllers[idx];
+         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
+         if (!md) {
+@@ -1553,7 +1571,7 @@
+     uint32_t runProbe = 0;
+     PE_parse_boot_argn("x1e-usb-probe", &runProbe, sizeof(runProbe));
+     if (enableHost && runProbe) {
+-        for (uint32_t idx = 0; idx < (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])); idx++) {
++        for (uint32_t idx = 0; idx < kControllerCount; idx++) {
+             if (validMask[idx] && connectedMask[idx]) {
+                 runRawXhciProbe(kControllers[idx]);
+                 break;
+@@ -1570,7 +1588,7 @@
+ 
+     // Pass 3: publish X1EUsbXhciNub for each valid controller
+     uint32_t published = 0;
+-    for (uint32_t idx = 0; idx < (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])); idx++) {
++    for (uint32_t idx = 0; idx < kControllerCount; idx++) {
+         if (!validMask[idx])
+             continue;
+         const auto &desc = kControllers[idx];

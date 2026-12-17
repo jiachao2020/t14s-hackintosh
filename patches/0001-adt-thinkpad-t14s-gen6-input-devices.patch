@@ -1,0 +1,75 @@
+--- a/tools/stage1-kernel/build_x1e_adt.py
++++ b/tools/stage1-kernel/build_x1e_adt.py
+@@ -289,6 +289,11 @@
+     # TLMM @ 0x0F100000 (stride 0x1000 per GPIO, GPIO_IN_OUT at +0x4, active-low):
+     #   Keyboard ECKB:  addr 0x3A, desc reg 0x01, VID:PID 048D:8987, TLMM GPIO 67 -> 0x0F143000
+     #   Touchpad TCPD:  addr 0x2C, desc reg 0x20, VID:PID 06CB:CF00, TLMM GPIO  3 -> 0x0F103000
++    # ThinkPad T14s Gen 6 (OLED), read from this machine's own device tree (i2c@b80000, 2026-12-16): same controller and pins,
++    # ELAN devices instead of ITE / Synaptics, and no touchscreen (the i2c@.../touchscreen@10 node of the tree is not bound
++    # to hardware there):
++    #   Keyboard:      addr 0x3A, desc reg 0x01, VID:PID 04F3:000D, TLMM GPIO 67 -> 0x0F143000
++    #   Touchpad:      addr 0x15, desc reg 0x01, VID:PID 04F3:3195, TLMM GPIO  3 -> 0x0F103000
+     # NOTE: Keep /arm-io ranges as a single 24-byte entry (ArmCpu requires ranges->getLength() == 24),
+     # and pass physical MMIO addresses via snapintosh,geni-phys / snapintosh,gpio-phys.
+     kbd_node = adt_node(
+@@ -299,12 +304,12 @@
+             ("snapintosh,gpio-phys", u64(0x0F143000)),
+             ("snapintosh,hid-address", u32(0x3A)),
+             ("snapintosh,hid-descriptor-reg", u32(0x01)),
+-            ("snapintosh,hid-vendor-product", struct.pack("<II", 0x048D, 0x8987)),
++            ("snapintosh,hid-vendor-product", struct.pack("<II", 0x04F3, 0x000D)),
+             ("snapintosh,bus-hz", u32(400000)),
+             ("snapintosh,poll-us", u32(8000)),
+             ("snapintosh,irq-policy", u32(1)),
+             ("snapintosh,attention", struct.pack("<II", 0x4, 1)),
+-            ("snapintosh,hid-product", cstr("Yoga Slim 7x Keyboard")),
++            ("snapintosh,hid-product", cstr("ThinkPad T14s Gen 6 Keyboard")),
+         ],
+     )
+     tpd_node = adt_node(
+@@ -313,31 +318,18 @@
+             ("compatible", cstr("snapintosh,geni-i2c-hid")),
+             ("snapintosh,geni-phys", u64(0x00B80000)),
+             ("snapintosh,gpio-phys", u64(0x0F103000)),
+-            ("snapintosh,hid-address", u32(0x2C)),
+-            ("snapintosh,hid-descriptor-reg", u32(0x20)),
+-            ("snapintosh,bus-hz", u32(400000)),
+-            ("snapintosh,poll-us", u32(8000)),
+-            ("snapintosh,irq-policy", u32(1)),
+-            ("snapintosh,attention", struct.pack("<II", 0x4, 1)),
+-            ("snapintosh,hid-product", cstr("Yoga Slim 7x Touchpad")),
+-        ],
+-    )
+-    # Yoga Slim 7x Goodix 27C6:0123 Touchscreen on I2C9 @ 0x00A80000, addr 0x14, desc reg 0x01, TLMM GPIO 51 -> 0x0F133000
+-    ts_node = adt_node(
+-        "i2c-hid-ts",
+-        properties=[
+-            ("compatible", cstr("snapintosh,geni-i2c-hid")),
+-            ("snapintosh,geni-phys", u64(0x00A80000)),
+-            ("snapintosh,gpio-phys", u64(0x0F133000)),
+-            ("snapintosh,hid-address", u32(0x14)),
++            ("snapintosh,hid-address", u32(0x15)),
+             ("snapintosh,hid-descriptor-reg", u32(0x01)),
++            ("snapintosh,hid-vendor-product", struct.pack("<II", 0x04F3, 0x3195)),
+             ("snapintosh,bus-hz", u32(400000)),
+             ("snapintosh,poll-us", u32(8000)),
+             ("snapintosh,irq-policy", u32(1)),
+             ("snapintosh,attention", struct.pack("<II", 0x4, 1)),
+-            ("snapintosh,hid-product", cstr("Yoga Slim 7x Touchscreen")),
++            ("snapintosh,hid-product", cstr("ThinkPad T14s Gen 6 Touchpad")),
+         ],
+     )
++    # Yoga Slim 7x Goodix 27C6:0123 Touchscreen on I2C9 @ 0x00A80000, addr 0x14, desc reg 0x01, TLMM GPIO 51 -> 0x0F133000.
++    # The T14s Gen 6 has no touchscreen: no i2c-hid-ts node.
+     bt_node = adt_node(
+         "bluetooth",
+         properties=[
+@@ -357,7 +349,7 @@
+             ("#size-cells", u32(2)),
+             ("ranges", struct.pack("<QQQ", 0, 0x17000000, 0x01000000)),
+         ],
+-        children=[intc_node, gpu_node, kbd_node, tpd_node, ts_node, bt_node],
++        children=[intc_node, gpu_node, kbd_node, tpd_node, bt_node],
+     )
+ 
+     product_props = [

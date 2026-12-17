@@ -1,0 +1,44 @@
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -700,6 +700,41 @@
+         gAtu.w32(0x0, 0);
+         gAtu.w32(0x4, 0x80000000u);
+     }
++    // T14s UEFI leaves the RC inbound iATU windows disabled (unlike the Yoga Slim 7x), so WCN7850
++    // inbound MemRd/Wr TLPs (BHI image fetch at 0xf0800000, MHI rings, MSI) time out and PBL reports
++    // 0xef128100. DWC unrolled inbound region r lives at 0x100 + r*0x200; program a 4 GiB identity
++    // window (bus 0 -> CPU 0) on the first free inbound region before enabling bus mastering.
++    bool inboundOk = false;
++    for (uint32_t r = 0; r < 8u && !inboundOk; r++) {
++        const uint32_t o = 0x100u + r * 0x200u;
++        const uint32_t c1 = gAtu.r32(o), c2 = gAtu.r32(o + 0x4u);
++        const uint64_t base = (uint64_t(gAtu.r32(o + 0xCu)) << 32) | gAtu.r32(o + 0x8u);
++        const uint32_t limit = gAtu.r32(o + 0x10u);
++        const uint64_t tgt = (uint64_t(gAtu.r32(o + 0x18u)) << 32) | gAtu.r32(o + 0x14u);
++        if ((c2 & 0x80000000u) && (c1 & 0x1fu) == 0u && base == 0u && tgt == 0u && limit >= 0xFFFFFFFFu) {
++            xlog("iATU ib%u identity already active ctrl1=%#x ctrl2=%#x limit=%#x\n", r, c1, c2, limit);
++            inboundOk = true;
++            break;
++        }
++        if (c2 & 0x80000000u)
++            continue;
++        xlog("iATU ib%u before ctrl1=%#x ctrl2=%#x base=%#llx limit=%#x target=%#llx; programming 4 GiB identity\n",
++             r, c1, c2, (unsigned long long)base, limit, (unsigned long long)tgt);
++        gAtu.w32(o + 0x8u, 0u);
++        gAtu.w32(o + 0xCu, 0u);
++        gAtu.w32(o + 0x10u, 0xFFFFFFFFu);
++        gAtu.w32(o + 0x14u, 0u);
++        gAtu.w32(o + 0x18u, 0u);
++        gAtu.w32(o + 0x0u, 0u);
++        gAtu.w32(o + 0x4u, 0x80000000u);
++        for (int i = 0; i < 50 && !(gAtu.r32(o + 0x4u) & 0x80000000u); i++)
++            IODelay(10);
++        const uint32_t c1a = gAtu.r32(o), c2a = gAtu.r32(o + 0x4u);
++        xlog("iATU ib%u after ctrl1=%#x ctrl2=%#x limit=%#x\n", r, c1a, c2a, gAtu.r32(o + 0x10u));
++        inboundOk = (c2a & 0x80000000u) != 0u;
++    }
++    if (!inboundOk)
++        xlog("WARNING: no free iATU inbound window; WCN7850 DMA will fail\n");
+     uint64_t bar = (uint64_t(gCfg.r32(0x14)) << 32 | gCfg.r32(0x10)) & ~0xfULL;
+     if (bar < kMemWinBase || bar + kBarLen - 1 > kMemWinLimit) {
+         xlog("BAR0 %#llx outside MEM window\n", bar);

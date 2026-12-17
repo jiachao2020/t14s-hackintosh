@@ -1,0 +1,51 @@
+--- a/tools/stage1-kernel/build_x1e_adt.py
++++ b/tools/stage1-kernel/build_x1e_adt.py
+@@ -136,7 +136,8 @@
+ 
+ 
+ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, include_ramdisk: bool = True, include_addon: bool = False,
+-              display_gamut: str = "", ecore_count: int = 4, identity: str = "Mac17,9", root_model: str = "") -> bytes:
++              display_gamut: str = "", ecore_count: int = 4, identity: str = "Mac17,9", root_model: str = "",
++              no_notch: bool = False) -> bytes:
+     ident = IDENTITIES[identity]
+     if not (1 <= window_gib <= 30) or (window_gib * 1024) % 2 != 0:
+         raise ValueError("DarwinBoot window must be 1..30 GiB")
+@@ -366,7 +367,10 @@
+         gamut_val = display_gamut if display_gamut else ident["gamut"]
+         product_props.extend([
+             ("product-id", ident["product_id"]),
+-            ("front-cam-offset-from-center", ident["front_cam_offset"]),
++        ])
++        if not no_notch:
++            product_props.append(("front-cam-offset-from-center", ident["front_cam_offset"]))
++        product_props.extend([
+             ("compatible-app-variant", cstr("MacFamily20,1")),
+             ("app-macho-architecture", cstr("arm64")),
+             ("artwork-device-idiom", cstr("mac")),
+@@ -385,7 +389,7 @@
+             ("allow-32bit-apps", u32(1)),
+             ("oled-display", u32(1)),
+             ("has-round-cornered-mac-display", u32(1)),
+-            ("partially-occluded-display", u32(1)),
++            ("partially-occluded-display", u32(0 if no_notch else 1)),
+             ("supports-burnin-mitigation", u32(1)),
+             ("display-mirroring", u32(1)),
+             ("sandman-support", u32(1)),
+@@ -452,6 +456,7 @@
+     parser.add_argument("--identity", default="Mac17,9", choices=sorted(IDENTITIES), help="Model identity (default Mac17,9 = 14-inch M5 Pro)")
+     parser.add_argument("--root-model", default="", help="Override root device-tree 'model' property (default: identity preset)")
+     parser.add_argument("--ecore-count", type=int, default=4, help="Number of trailing CPUs marked cluster-type 'E' for sched_amp (default 4 = 8P+4E)")
++    parser.add_argument("--no-notch", action="store_true", help="Mark the built-in display as unoccluded (T14s 2880x1800: partially-occluded-display=0, omit front-cam-offset-from-center)")
+     parser.add_argument(
+         "--output",
+         type=Path,
+@@ -460,7 +465,8 @@
+     args = parser.parse_args()
+     lp_sip0 = args.lp_sip0 if args.lp_sip0 is not None else (0x2 if args.for_kc else 0x0)
+     adt_bytes = build_adt(args.window_gib, for_kc=args.for_kc, lp_sip0=lp_sip0, include_ramdisk=not args.no_ramdisk, include_addon=args.addon,
+-                          display_gamut=args.display_gamut, ecore_count=args.ecore_count, identity=args.identity, root_model=args.root_model)
++                          display_gamut=args.display_gamut, ecore_count=args.ecore_count, identity=args.identity, root_model=args.root_model,
++                          no_notch=args.no_notch)
+     args.output.parent.mkdir(parents=True, exist_ok=True)
+     args.output.write_bytes(adt_bytes)
+     print(f"Built ADT: {args.output} ({len(adt_bytes)} bytes, window={args.window_gib} GiB, for_kc={args.for_kc}, lp_sip0={lp_sip0:#x}, ecores={args.ecore_count}, identity={args.identity})")

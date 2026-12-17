@@ -1,0 +1,19 @@
+--- a/tools/stage1-kc/build-kc-x1e.sh
++++ b/tools/stage1-kc/build-kc-x1e.sh
+@@ -104,12 +104,12 @@
+ mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$NET_INC/IOKit"
+ # X1EEthernet needs Apple's open-source IONetworkingFamily-188 headers (APSL-2.0); the SDK's copy lacks the reserved
+ # vtable slots it links against (_RESERVEDIONetworkController5 ...). Fetched once into build/.
+-NET_SRC="${IONETWORKING_DIR:-$ROOT/build/IONetworkingFamily-188}"
+-if [ ! -f "$NET_SRC/IOEthernetController.h" ]; then
+-  git clone -q --depth 1 --branch IONetworkingFamily-188 https://github.com/apple-oss-distributions/IONetworkingFamily.git "$NET_SRC"
++NET_HDRS="${IONETWORKING_DIR:-$ROOT/build/IONetworkingFamily-188}"  # (was NET_SRC, which overwrote the X1EEthernet.cpp path passed to the compile block below)
++if [ ! -f "$NET_HDRS/IOEthernetController.h" ]; then
++  git clone -q --depth 1 --branch IONetworkingFamily-188 https://github.com/apple-oss-distributions/IONetworkingFamily.git "$NET_HDRS"
+ fi
+ if [ ! -e "$NET_INC/IOKit/network" ]; then
+-  ln -s "$NET_SRC" "$NET_INC/IOKit/network"
++  ln -s "$NET_HDRS" "$NET_INC/IOKit/network"
+ fi
+ if [ ! -f "$USB_OUT/OriginalUsbXhciABI.h" ]; then
+   python3 "$ROOT/refs/lenzhang_UniXNU-xiaomipad8pro/tooling/k27/xhci-abi.py" header \

@@ -1,0 +1,52 @@
+--- /home/jiachao/.zcode/workspace/default/mac-free/runner/t14s/pristine/tools/stage1-kc/native-wifi/X1EWifi.cpp	2026-12-14 23:18:04.000000000 +0800
++++ /home/jiachao/.zcode/workspace/default/mac-free/snapdragon-hackintosh/sqlsec-Snapdragon-Hackintosh-3563c00/tools/stage1-kc/native-wifi/X1EWifi.cpp	2026-12-16 12:53:54.031786763 +0800
+@@ -113,7 +113,7 @@
+     void w32(uint32_t o, uint32_t v) const { *reinterpret_cast<volatile uint32_t *>(va + o) = v; __builtin_arm_dsb(0xf); }
+ };
+ 
+-Map gCfg, gDbi, gAtu, gBar;
++Map gCfg, gDbi, gAtu, gBar, gTlmm;
+ // W7: quiet defaults (x1e-wifi-debug=1 / x1e-wifi-trace=1 / x1e-wifi-linkwatch=1 re-enable W4 diagnostics).
+ // W9: x1e-wifi-irq=1 (default) enables real GIC SPI 141 interrupt delivery after nw_wifi_start(); 0 forces 1 ms polling.
+ uint32_t gDebug = 0, gDmaFlush = 0, gTrace = 0, gLinkWatch = 0, gWantIrq = 1, gBufPoolMib = 16;
+@@ -651,6 +651,31 @@
+ lx_platform gPlat;
+ nw_board gBoard;
+ 
++// T14s/UEFI may leave WCN7850's enable pins deasserted; Linux drives all three high before ath12k starts.
++// Assert VREG_WCN_3P3_EN (GPIO214), WLAN_EN (117) and BT_EN (116) here before touching PCIe/MHI.
++bool wifiPowerPins()
++{
++    static constexpr uint64_t kTlmmPhys = 0x0F100000ULL;
++    static constexpr uint32_t kTlmmMapBytes = 0xE0000u;   // through GPIO214 @ +0xD6000
++    if (!gTlmm.open(kTlmmPhys, kTlmmMapBytes)) {
++        xlog("TLMM map failed\n");
++        return false;
++    }
++    static const struct { uint32_t gpio; const char *name; } pins[] = {
++        { 214u, "VREG_WCN_3P3_EN" }, { 117u, "WLAN_EN" }, { 116u, "BT_EN" },
++    };
++    for (const auto &p : pins) {
++        const uint32_t off = p.gpio * 0x1000u;
++        const uint32_t oldCfg = gTlmm.r32(off), oldIo = gTlmm.r32(off + 4u);
++        gTlmm.w32(off + 4u, 2u);                         // GPIO_OUT = 1
++        gTlmm.w32(off, (7u << 6) | (1u << 9));           // GPIO func0, output enable (as X1EBluetooth BT_EN)
++        xlog("TLMM gpio%u %s: cfg %#x -> %#x, io %#x -> %#x\n",
++             p.gpio, p.name, oldCfg, gTlmm.r32(off), oldIo, gTlmm.r32(off + 4u));
++    }
++    IOSleep(20);
++    return true;
++}
++
+ bool hwSetup()
+ {
+     if (!gCfg.open(kCfgPhys, 0x1000) || !gDbi.open(kDbiPhys, 0x1000) || !gAtu.open(kAtuPhys, 0x1000) ||
+@@ -1626,7 +1651,7 @@
+     registerService();
+     if (!enable)
+         return true;
+-    if (!addonInit() || !poolInit(mib) || !hwSetup()) {
++    if (!addonInit() || !poolInit(mib) || !wifiPowerPins() || !hwSetup()) {
+         xlog("setup failed\n");
+         return true;
+     }

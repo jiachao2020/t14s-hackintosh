@@ -1,0 +1,107 @@
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -667,8 +667,11 @@
+     for (const auto &p : pins) {
+         const uint32_t off = p.gpio * 0x1000u;
+         const uint32_t oldCfg = gTlmm.r32(off), oldIo = gTlmm.r32(off + 4u);
++        // Preserve upper configuration bits (e.g. gpio214's 0x1800): only force func=GPIO, 2mA, output enable.
++        const uint32_t newCfg = (oldCfg & ~0x3FFu) | (7u << 6) | (1u << 9);
+         gTlmm.w32(off + 4u, 2u);                         // GPIO_OUT = 1
+-        gTlmm.w32(off, (7u << 6) | (1u << 9));           // GPIO func0, output enable (as X1EBluetooth BT_EN)
++        if (newCfg != oldCfg)
++            gTlmm.w32(off, newCfg);
+         xlog("TLMM gpio%u %s: cfg %#x -> %#x, io %#x -> %#x\n",
+              p.gpio, p.name, oldCfg, gTlmm.r32(off), oldIo, gTlmm.r32(off + 4u));
+     }
+@@ -683,22 +686,81 @@
+         xlog("map cfg/dbi/atu failed\n");
+         return false;
+     }
++    auto progOb = [&](uint32_t reg, uint32_t type, uint32_t cpuBase, uint32_t cpuLimit, uint32_t target) {
++        const uint32_t o = reg * 0x200u;
++        gAtu.w32(o + 0x08u, cpuBase);
++        gAtu.w32(o + 0x0Cu, 0u);
++        gAtu.w32(o + 0x10u, cpuLimit);
++        gAtu.w32(o + 0x14u, target);
++        gAtu.w32(o + 0x18u, 0u);
++        gAtu.w32(o + 0x00u, type);
++        gAtu.w32(o + 0x04u, 0x80000000u);
++        for (int i = 0; i < 50 && !(gAtu.r32(o + 0x04u) & 0x80000000u); i++)
++            IODelay(10);
++        return (gAtu.r32(o + 0x04u) & 0x80000000u) != 0u;
++    };
++    // UEFI is not guaranteed to leave CFG0 programmed after a Linux shutdown/reboot. Program an
++    // outbound CFG0 window ourselves: CPU 0x7c100000..0x7c1fffff -> PCI bus 1 (PCIE_ATU_BUS(1)=0x01000000).
++    const uint32_t cfgBase = uint32_t(kCfgPhys), cfgLimit = cfgBase + 0xFFFFFu;
++    bool cfgOk = false;
++    int cfgReg = -1, freeOb = -1;
++    for (uint32_t r = 0; r < 4u; r++) {
++        const uint32_t o = r * 0x200u;
++        const uint32_t c1 = gAtu.r32(o), c2 = gAtu.r32(o + 0x4u);
++        const uint32_t base = gAtu.r32(o + 0x8u), lim = gAtu.r32(o + 0x10u), tgt = gAtu.r32(o + 0x14u);
++        if ((c2 & 0x80000000u) && (c1 & 0x1fu) == 4u && base <= cfgBase && lim >= cfgBase + 0xFFFu &&
++            ((tgt >> 24) & 0xffu) == 1u) {
++            cfgOk = true;
++            cfgReg = int(r);
++            xlog("iATU ob%u CFG0 already active base=%#x limit=%#x target=%#x ctrl1=%#x ctrl2=%#x\n",
++                 r, base, lim, tgt, c1, c2);
++            break;
++        }
++        if (!(c2 & 0x80000000u) && freeOb < 0)
++            freeOb = int(r);
++    }
++    if (!cfgOk) {
++        const int r = freeOb >= 0 ? freeOb : 2;
++        xlog("iATU CFG0 missing -> programming ob%d %#x-%#x -> bus1 target=%#x\n",
++             r, cfgBase, cfgLimit, 0x01000000u);
++        if (progOb(uint32_t(r), 4u, cfgBase, cfgLimit, 0x01000000u))
++            cfgReg = r;
++        else
++            xlog("WARNING: CFG0 iATU enable readback failed\n");
++    }
+     uint32_t lnk = gDbi.r32(0x80) >> 16; // RP PCIe cap @0x70, LNKSTA at +0x12
+     uint32_t id = gCfg.r32(0x0);
+-    xlog("RP LNKSTA=%#x EP id=%#x\n", lnk, id);
++    xlog("RP LNKSTA=%#x CFG0=ob%d EP id=%#x\n", lnk, cfgReg, id);
+     if (!(lnk & 0x2000u) || id != 0x110717cbu) {
+         xlog("link down or not WCN7850; giving up\n");
+         return false;
+     }
+-    // iATU ob0 = MEM identity window (W3 verified)
+-    if (!(gAtu.r32(0x4) & 0x80000000u)) {
+-        gAtu.w32(0x8, uint32_t(kMemWinBase));
+-        gAtu.w32(0xC, 0);
+-        gAtu.w32(0x10, uint32_t(kMemWinLimit));
+-        gAtu.w32(0x14, uint32_t(kMemWinBase));
+-        gAtu.w32(0x18, 0);
+-        gAtu.w32(0x0, 0);
+-        gAtu.w32(0x4, 0x80000000u);
++    // iATU outbound MEM identity window (W3 verified); find an existing one or program a free region.
++    bool memOk = false;
++    for (uint32_t r = 0; r < 4u; r++) {
++        const uint32_t o = r * 0x200u;
++        const uint32_t c1 = gAtu.r32(o), c2 = gAtu.r32(o + 0x4u);
++        const uint32_t base = gAtu.r32(o + 0x8u), lim = gAtu.r32(o + 0x10u), tgt = gAtu.r32(o + 0x14u);
++        if ((c2 & 0x80000000u) && (c1 & 0x1fu) == 0u && base <= uint32_t(kMemWinBase) &&
++            lim >= uint32_t(kMemWinLimit)) {
++            memOk = true;
++            xlog("iATU ob%u MEM window active base=%#x limit=%#x target=%#x\n", r, base, lim, tgt);
++            break;
++        }
++    }
++    if (!memOk) {
++        int r = -1;
++        for (uint32_t i = 0; i < 4u; i++) {
++            if (!(gAtu.r32(i * 0x200u + 0x4u) & 0x80000000u)) {
++                r = int(i);
++                break;
++            }
++        }
++        if (r < 0) r = 0;
++        xlog("iATU MEM missing -> programming ob%d %#x-%#x identity\n",
++             r, uint32_t(kMemWinBase), uint32_t(kMemWinLimit));
++        if (!progOb(uint32_t(r), 0u, uint32_t(kMemWinBase), uint32_t(kMemWinLimit), uint32_t(kMemWinBase)))
++            xlog("WARNING: MEM iATU enable readback failed\n");
+     }
+     // T14s UEFI leaves the RC inbound iATU windows disabled (unlike the Yoga Slim 7x), so WCN7850
+     // inbound MemRd/Wr TLPs (BHI image fetch at 0xf0800000, MHI rings, MSI) time out and PBL reports
